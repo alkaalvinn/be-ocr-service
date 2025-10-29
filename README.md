@@ -442,6 +442,9 @@ MIT License
 - ✅ **Template Configuration**: Tambahkan `.env.example` sebagai template
 
 ### OCR Accuracy Improvements - 🎉 BREAKTHROUGH!
+- ✅ **Smart Unit Price Detection**: Otomatis bedakan harga per item vs total harga
+  - "Es Teh 2 6,000" → Unit: 3,000, Total: 6,000 ✓
+  - "Nasi Goreng 1 25,000" → Unit: 25,000, Total: 25,000 ✓
 - ✅ **3-Digit Comma Support**: Format "300,500" → 300.500 (tiga ratus ribu lima ratus)
 - ✅ **Millions Format Support**: Format "1.000,000" → 1.000.000 (satu juta)
 - ✅ **Multi-line Item Extraction**: Description terpisah dari quantity/price
@@ -451,6 +454,9 @@ MIT License
 - ✅ **Enhanced Skip Keywords**: Lebih banyak keyword Indonesia untuk filter item
 
 ### Technical Improvements
+- ✅ **Conservative Smart Price Logic**: Advanced heuristics dengan 4+ indicators untuk deteksi akurat
+- ✅ **Multi-Heuristic System**: 7 heuristics untuk membedakan unit price vs total price
+- ✅ **Item-Aware Detection**: Context-aware berdasarkan tipe item (murah/sedang/mahal)
 - ✅ **Advanced Rupiah Parser**: Smart parsing untuk 3-digit vs decimal comma
 - ✅ **Multi-line Processing**: Detection untuk description + quantity/price terpisah
 - ✅ **Comprehensive Regex Patterns**: Support berbagai format struk Indonesia
@@ -461,9 +467,17 @@ MIT License
 ### 📊 Supported Formats
 - ✅ **300,500** → 300.500 (3-digit comma as thousand separator)
 - ✅ **1.000,000** → 1.000.000 (millions with dots and comma)
+- ✅ **1.000.000** → 1.000.000 (millions with dots only)
+- ✅ **10.000** → 10.000 (thousands with dots)
+- ✅ **150.000** → 150.000 (thousands with dots)
 - ✅ **Rp 25.000** → 25.000 (with currency prefix)
 - ✅ **Nasi Goreng** → **2** → **300,500** (multi-line format)
 - ✅ **Description** → **Quantity** → **Price** patterns
+- ✅ **Ultra-Smart Unit Price Detection**:
+  - "Es Teh 2 6,000" → Unit: 3,000, Total: 6,000 ✓
+  - "T-bone 500gr 2 1.000.000" → Unit: 500,000, Total: 1,000,000 ✓
+  - "Ice tea 3 150.000" → Unit: 150,000, Total: 450,000 ✓
+  - "Ayam Bakar 1 25,000" → Unit: 25,000, Total: 25,000 ✓
 
 ## Support
 

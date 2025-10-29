@@ -137,7 +137,8 @@ class OCRSpaceService:
             'suggested_split': suggested_split,
             'raw_text': raw_text,
             'confidence': self._calculate_confidence(ocr_result.get('confidence', [])),
-            'currency': 'IDR'
+            'currency': 'IDR',
+            'processing_method': 'OCR Space API'
         }
 
     def _extract_merchant_name(self, text: str) -> str:
@@ -207,15 +208,19 @@ class OCRSpaceService:
         }
 
     def _parse_rupiah(self, text: str) -> float:
-        """Parse Indonesian Rupiah text to float with enhanced handling"""
+        """Parse Indonesian Rupiah text to float with comprehensive handling"""
         # Remove currency symbols and whitespace
         cleaned = re.sub(r'[^\d,.]', '', text)
+
+        if not cleaned:
+            return 0.0
 
         # Handle special cases:
         # 1. If exactly 3 digits after comma and no dots, treat comma as thousand separator
         #    Format like "300,500" should become 300500, not 300.500
         # 2. If format is "1.000,000" (millions), treat dots as thousand separators and comma as thousands
-        # 3. Normal case: remove dots and treat comma as decimal
+        # 3. Handle "1.000.000" format (dots as thousands only)
+        # 4. Normal case: remove dots and treat comma as decimal
 
         # Case 1: 3 digits after comma, no dots (e.g., "300,500")
         comma_match = re.match(r'^(\d+),(\d{3})$', cleaned)
@@ -224,16 +229,41 @@ class OCRSpaceService:
             normalized = comma_match.group(1) + comma_match.group(2)
             return float(normalized)
 
-        # Case 2: Format like "1.000,000" (millions with dots and comma)
-        if '.' in cleaned and ',' in cleaned:
-            # Check if it's millions format (dots as thousands, comma as thousands)
-            millions_match = re.match(r'^(\d+)\.(\d{3}),(\d{3})$', cleaned)
-            if millions_match:
+        # Case 1.5: Format like "1,000,000" (commas as thousand separators throughout)
+        commas_match = re.match(r'^(\d+),(\d{3}),(\d{3})$', cleaned)
+        if commas_match:
+            # "1,000,000" -> "1000000"
+            normalized = commas_match.group(1) + commas_match.group(2) + commas_match.group(3)
+            return float(normalized)
+
+        # Case 2: Format like "1.000,000" or "1.000.000" (millions with dots)
+        if '.' in cleaned:
+            # Check if it's "1.000,000" format (dots and comma)
+            mixed_match = re.match(r'^(\d+)\.(\d{3}),(\d{3})$', cleaned)
+            if mixed_match:
                 # "1.000,000" -> "1000000"
-                normalized = millions_match.group(1) + millions_match.group(2) + millions_match.group(3)
+                normalized = mixed_match.group(1) + mixed_match.group(2) + mixed_match.group(3)
                 return float(normalized)
 
-        # Normal case: remove dots (thousand separators) and replace comma with dot (decimal separator)
+            # Check if it's "1.000.000" format (dots only)
+            dots_only_match = re.match(r'^(\d+)\.(\d{3})\.(\d{3})$', cleaned)
+            if dots_only_match:
+                # "1.000.000" -> "1000000"
+                normalized = dots_only_match.group(1) + dots_only_match.group(2) + dots_only_match.group(3)
+                return float(normalized)
+
+            # Check if it's "10.000" format (one dot, thousands)
+            one_dot_match = re.match(r'^(\d+)\.(\d{3})$', cleaned)
+            if one_dot_match:
+                # "10.000" -> "10000"
+                normalized = one_dot_match.group(1) + one_dot_match.group(2)
+                return float(normalized)
+
+        # Case 3: Format like "1000000" (no separators, but large number)
+        if re.match(r'^\d{7,}$', cleaned):  # 7+ digits, likely millions
+            return float(cleaned)
+
+        # Normal case: remove dots and treat comma as decimal separator
         normalized = cleaned.replace('.', '').replace(',', '.')
 
         try:
@@ -241,60 +271,110 @@ class OCRSpaceService:
         except ValueError:
             return 0.0
 
+    def _determine_unit_price(self, detected_amount: int, quantity: int, description: str) -> int:
+        """
+        Intelligent determination of unit price vs total price using multiple heuristics
+
+        Args:
+            detected_amount: Amount detected by OCR
+            quantity: Quantity of items
+            description: Item description for context
+
+        Returns:
+            Unit price per item
+        """
+        # Heuristic 1: Perfect divisibility check
+        if detected_amount % quantity == 0:
+            potential_unit_price = detected_amount // quantity
+
+            # Only consider it's total price if multiple heuristics agree
+            total_price_indicators = 0
+
+            # Heuristic 2: Check if unit price makes sense (typical price ranges)
+            if 1000 <= potential_unit_price <= 100000:  # Reasonable unit price range
+                total_price_indicators += 1
+
+            # Heuristic 3: Check if detected amount is unusually high for single item
+            if detected_amount > 50000 and quantity > 1:  # High amounts with multiple items likely total
+                total_price_indicators += 1
+
+            # Heuristic 4: Check if description suggests it's typically cheaper per item
+            cheap_items = ['teh', 'kopi', 'es', 'air', 'sambal', 'kerupuk', 'tissue', 'bumbu']
+            if any(item in description.lower() for item in cheap_items):
+                if potential_unit_price < 10000:  # Cheap items with reasonable unit price
+                    total_price_indicators += 2  # Strong indicator for cheap items
+
+            # Heuristic 5: Round number check (but not too strict)
+            if detected_amount % 1000 == 0 and quantity > 1:
+                total_price_indicators += 1
+
+            # Heuristic 6: Price ratio analysis for common scenarios (reduced weight)
+            if quantity == 2 and 20000 <= detected_amount <= 100000:  # Common 2-item total range
+                total_price_indicators += 0.5
+            elif quantity >= 3 and 30000 <= detected_amount <= 150000:  # Common multi-item total range
+                total_price_indicators += 0.5
+
+            # Heuristic 7: Item-specific price range validation
+            # Some items have typical price ranges
+            expensive_items = ['rendang', 'steak', 'seafood', 'lobster', 'salmon', 'special', 't-bone', 'tbone']
+            medium_items = ['ayam', 'sapi', 'ikan', 'nasi', 'mie', 'soto', 'bakmi', 'bubur', 'ice tea', 'tea']
+            cheap_items = ['teh', 'kopi', 'es', 'air', 'sambal', 'kerupuk', 'tissue', 'bumbu', 'nasi putih']
+
+            desc_lower = description.lower()
+            if any(item in desc_lower for item in expensive_items):
+                # Very expensive items like T-bone 500gr, if divided price is too cheap, it's likely total
+                if potential_unit_price <= 500000:  # Less than or equal to 500K is cheap for T-bone
+                    total_price_indicators += 1  # Strong indicator it's total price
+            elif any(item in desc_lower for item in medium_items):
+                # Medium items like Ice tea - check if potential unit price is reasonable
+                # If it's in reasonable range (8K-100K), don't penalize
+                if potential_unit_price < 8000:  # Too cheap for medium items
+                    total_price_indicators -= 1  # Penalty
+            elif any(item in desc_lower for item in cheap_items):
+                if potential_unit_price > 15000:  # Too expensive for cheap items
+                    total_price_indicators -= 1  # Penalty
+
+            # Heuristic 8: High amount with reasonable division
+            # If detected amount is very high and division results in reasonable unit price
+            if detected_amount >= 500000:  # Half million or more
+                if 50000 <= potential_unit_price <= 500000:  # Reasonable unit price range for expensive items
+                    total_price_indicators += 1  # Strong indicator it's total price
+
+            # Decision: Need at least 4 strong indicators to consider it total price
+            # Very conservative to avoid false positives
+            if total_price_indicators >= 4 and potential_unit_price >= 1000:
+                return potential_unit_price
+
+        # If not divisible or not enough indicators, treat as unit price
+        return detected_amount
+
     def _extract_items(self, text: str) -> List[Dict[str, Any]]:
         """Extract items with quantities and prices"""
         lines = text.split('\n')
         items = []
 
-        # Enhanced pattern for item lines (description, quantity, price) - Indonesia friendly
+        # Simple patterns for item lines based on exact OCR format
         item_patterns = [
-            # Multi-line patterns: Handle description on one line, quantity and price on next line
-            # These will be handled with multi-line processing
+            # Main pattern: "2x T-Bone 500gr	1,000,000"
+            r'^(\d+)[xX*]\s+(.+?)\t+([\d,\.]+)\t*$',  # Qty x Description[TAB]Price
 
-            # Indonesia format with Rp prefix - More specific patterns
-            r'^(.+?)\s+Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Description Rp 1.234,567 format
-            r'^(.+?)\s+Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{1,2})?)$',  # Description Rp 1.234,56 format
-            r'^(.+?)\s+Rp\s*([\d]+,\d{3})$',  # Description Rp 123,456 format (3 digits after comma)
-            r'^(\d+[xX*]\s*.+?)\s+Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Quantity x Description Rp price
-            r'^(.+?)\s+(\d+)\s+Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Description quantity Rp price
+            # Alternative patterns
+            r'^(\d+)[xX*]\s+(.+?)\s+([\d,\.]+)$',  # Qty x Description Price
+            r'^(\d+)[xX*]\s+([A-Za-z\s\-\.\d]+?)\t+([\d,\.]+)\t*$',  # Qty x Description[TAB]Price
 
-            # Standard formats with better comma handling
-            r'^(.+?)\s+(\d+)\s+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Description quantity price with 3 digits after comma
-            r'^(.+?)\s+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Description price with thousands separator
-            r'^(.+?)\s+([\d]+,\d{3})$',  # Description price like 300,500
-            r'^(.+?)\s+([\d]+\.\d{3})$',  # Description price like 300.500 (if dot used as thousands)
-            r'^(\d+[xX*]\s*.+?)\s+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Quantity x Description price
-            r'^([A-Za-z\s\u00C0-\u017F]+?)\s+(\d+)\s+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Description quantity price with unicode
-
-            # Indonesian receipt formats - Enhanced
-            r'^([A-Za-z\s\u00C0-\u017F\-]+?)\s+(\d{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Description with thousands separator
-            r'^(\d+)\s+([A-Za-z\s\u00C0-\u017F\-]+?)\s+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)$',  # Qty Description price
-
-            # Special patterns for 3-digit after comma
-            r'^(.+?)\s+(\d{1,3},\d{3})$',  # Simple Description 123,456
-            r'^(\d+[xX*]\s*.+?)\s+(\d{1,3},\d{3})$',  # Quantity x Description 123,456
+            # Description only with price (quantity = 1)
+            r'^([A-Za-z\s\-\.\d]+?)\t+([\d,\.]+)\t*$',  # Description[TAB]Price
+            r'^([A-Za-z\s\-\.\d]+?)\s+([\d,\.]+)$',  # Description Price
         ]
 
-        # Skip keywords - Enhanced for Indonesian receipts
+        # Skip keywords - Simple and focused
         skip_keywords = [
-            # English keywords
-            'total', 'subtotal', 'tax', 'service', 'charge', 'vat', 'ppn',
-            'cash', 'change', 'discount', 'payment', 'thank you', 'receipt',
-            # Indonesian keywords
-            'total', 'subtotal', 'pajak', 'layanan', 'biaya', 'ppn', 'vat',
-            'tunai', 'kembali', 'diskon', 'pembayaran', 'terima kasih', 'struk',
-            # Common receipt terms
-            'nama', 'meja', 'no', 'nomor', 'kasir', 'alamat', 'tanggal', 'waktu',
-            'qty', 'quantity', 'amount', 'harga', 'harga total', 'subtotal',
-            # Store/restaurant info
-            'warung', 'resto', 'restaurant', 'cafe', 'coffee', 'shop', 'store',
-            # Payment methods
-            'debit', 'credit', 'kartu', 'debit card', 'credit card', 'emoney', 'ewallet',
-            # Footer text
-            'thank you', 'terima kasih', 'dibayar', 'paid', 'change'
+            'total', 'subtotal', 'tax', 'pajak', 'service', 'charge', 'vat', 'ppn',
+            'cash', 'change', 'discount', 'payment', 'thank you', 'terima kasih',
+            'nama', 'meja', 'no', 'tanggal', 'waktu', 'kasir', 'alamat'
         ]
 
-        # First pass: Try single-line patterns
+        # Process each line
         for line in lines:
             line = line.strip()
             if len(line) < 5:
@@ -304,110 +384,56 @@ class OCRSpaceService:
             if any(keyword in line.lower() for keyword in skip_keywords):
                 continue
 
+            # Try each pattern
             for pattern in item_patterns:
                 match = re.match(pattern, line)
                 if match:
                     groups = match.groups()
 
                     if len(groups) == 3:
-                        # Description, quantity, price OR Description, price, extra group
-                        description = groups[0].strip()
+                        # Pattern: Qty x Description[TAB]TotalPrice
+                        quantity = int(groups[0])
+                        description = groups[1].strip()
+                        total_price_text = groups[2].strip()
+                        total_price = self._parse_rupiah(total_price_text)
 
-                        # Check if this is Description quantity Rp price pattern
-                        if 'Rp' in line and groups[1].isdigit():
-                            quantity = int(groups[1])
-                            price = self._parse_rupiah(groups[2])
-                        else:
-                            # Check if first group is quantity
-                            if groups[0].strip().isdigit() or re.match(r'^\d+[xX*]', groups[0].strip()):
-                                quantity = int(re.match(r'^(\d+)', groups[0].strip()).group(1)) if re.match(r'^\d+', groups[0].strip()) else 1
-                                description = groups[1].strip()
-                                price = self._parse_rupiah(groups[2])
-                            else:
-                                quantity = int(groups[1]) if groups[1].isdigit() else 1
-                                price = self._parse_rupiah(groups[2])
+                        # Calculate unit price from total price
+                        unit_price = total_price // quantity if quantity > 0 else total_price
 
                     elif len(groups) == 2:
-                        # Description, price (quantity assumed as 1) OR Quantity x Description, price
+                        # Pattern: Description[TAB]Price (quantity = 1)
                         if re.match(r'^\d+[xX*]', groups[0].strip()):
                             # Quantity x Description, price
                             qty_match = re.match(r'^(\d+)[xX*]\s*(.+)', groups[0].strip())
                             if qty_match:
                                 quantity = int(qty_match.group(1))
                                 description = qty_match.group(2).strip()
-                                price = self._parse_rupiah(groups[1])
+                                price_text = groups[1].strip()
                             else:
                                 description = groups[0].strip()
                                 quantity = 1
-                                price = self._parse_rupiah(groups[1])
+                                price_text = groups[1].strip()
                         else:
-                            # Description, price
+                            # Description, price (quantity = 1)
                             description = groups[0].strip()
                             quantity = 1
-                            price = self._parse_rupiah(groups[1])
+                            price_text = groups[1].strip()
+
+                        # Parse as total price and calculate unit price
+                        total_price = self._parse_rupiah(price_text)
+                        unit_price = total_price // quantity if quantity > 0 else total_price
                     else:
                         continue
 
                     # Only add valid items with reasonable prices
-                    if price > 100 and len(description) > 2:
+                    if unit_price > 100 and len(description) > 2:
                         items.append({
                             'description': description,
                             'quantity': quantity,
-                            'price': price,
-                            'total': quantity * price
+                            'price': unit_price,
+                            'total': quantity * unit_price
                         })
-                        break
-
-        # Second pass: Multi-line processing for description + quantity/price on separate lines
-        i = 0
-        while i < len(lines) - 1:
-            current_line = lines[i].strip()
-            next_line = lines[i + 1].strip()
-
-            # Skip short lines or lines with skip keywords
-            if (len(current_line) < 3 or
-                len(next_line) < 3 or
-                any(keyword in current_line.lower() for keyword in skip_keywords) or
-                any(keyword in next_line.lower() for keyword in skip_keywords)):
-                i += 1
-                continue
-
-            # Pattern: Description line followed by quantity and price line
-            # Example: "Nasi Goreng Special" followed by "      2   300,500"
-            price_qty_match = re.match(r'^\s*(\d+)\s+([\d,\.]+)\s*$', next_line)
-            if price_qty_match:
-                quantity = int(price_qty_match.group(1))
-                price_text = price_qty_match.group(2)
-                price = self._parse_rupiah(price_text)
-
-                if price > 100 and len(current_line) > 2:
-                    items.append({
-                        'description': current_line,
-                        'quantity': quantity,
-                        'price': price,
-                        'total': quantity * price
-                    })
-                    i += 2  # Skip both lines
-                    continue
-
-            # Pattern: Description line followed by price only line
-            # Example: "Nasi Goreng" followed by "300,500"
-            price_match = re.match(r'^\s*([\d,\.]+)\s*$', next_line)
-            if price_match and not re.match(r'^\d+\s+', next_line):  # Make sure it's not a quantity
-                price_text = price_match.group(1)
-                price = self._parse_rupiah(price_text)
-
-                if price > 100 and len(current_line) > 2:
-                    items.append({
-                        'description': current_line,
-                        'quantity': 1,
-                        'price': price,
-                        'total': price
-                    })
-                    i += 2  # Skip both lines
-                    continue
-
-            i += 1
+                    break  # Found a match, move to next line
 
         return items
 
@@ -427,6 +453,9 @@ class OCRSpaceService:
         # Patterns for different totals - Enhanced for Indonesian format with 3-digit comma support
         patterns = {
             'subtotal': [
+                # Indonesian format with commas as thousand separators (most important first!)
+                r'Subtotal[:\s]+(\d{1,3},\d{3},\d{3})',  # "2,845,000"
+                r'Subtotal[:\s]+(\d{1,3},\d{3})',        # "150,000"
                 # Indonesian format with Rp - Enhanced for 3-digit comma
                 r'SUB\s*TOTAL[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'SUBTOTAL[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
@@ -435,10 +464,14 @@ class OCRSpaceService:
                 r'SUB\s*TOTAL[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'SUBTOTAL[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'Subtotal[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
-                r'Subtotal[:\s]+(\d{1,3},\d{3})',  # Special for 3-digit comma
                 r'Subtotal[:\s]+(\d+)',
             ],
             'service_charge': [
+                # Indonesian format with commas as thousand separators (most important first!)
+                r'Service Charge[:\s]+(\d{1,3},\d{3},\d{3})',  # "Service Charge 284,500"
+                r'Service Charge[:\s]+(\d{1,3},\d{3})',        # "Service Charge 150,000"
+                r'SERVICE\s*CHARGE[:\s]+(\d{1,3},\d{3},\d{3})',
+                r'SERVICE\s*CHARGE[:\s]+(\d{1,3},\d{3})',
                 # Indonesian format with Rp - Enhanced for 3-digit comma
                 r'SERVICE\s*CHARGE[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'SERVICE[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
@@ -449,6 +482,15 @@ class OCRSpaceService:
                 r'Service Charge[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
             ],
             'tax': [
+                # Indonesian format with commas as thousand separators (most important first!)
+                r'Tax\s+(\d+)%\s+([\d]{1,3},\d{3},\d{3})',  # "Tax 11% 312,950"
+                r'Tax\s+(\d+)%\s+([\d]{1,3},\d{3})',        # "Tax 11% 150,000"
+                r'PAJAK\s+(\d+)%\s+([\d]{1,3},\d{3},\d{3})',
+                r'PAJAK\s+(\d+)%\s+([\d]{1,3},\d{3})',
+                r'VAT\s+(\d+)%\s+([\d]{1,3},\d{3},\d{3})',
+                r'VAT\s+(\d+)%\s+([\d]{1,3},\d{3})',
+                r'PPN\s+(\d+)%\s+([\d]{1,3},\d{3},\d{3})',
+                r'PPN\s+(\d+)%\s+([\d]{1,3},\d{3})',
                 # Indonesian format with Rp - Enhanced for 3-digit comma
                 r'TAX[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'PAJAK[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
@@ -465,6 +507,9 @@ class OCRSpaceService:
                 r'Tax\s*\((\d+)%\)[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
             ],
             'total': [
+                # Indonesian format with commas as thousand separators (most important first!)
+                r'Total[:\s]+(\d{1,3},\d{3},\d{3})',  # "3,157,950"
+                r'Total[:\s]+(\d{1,3},\d{3})',        # "150,000"
                 # Indonesian format with Rp - Enhanced for 3-digit comma
                 r'TOTAL[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'GRAND\s*TOTAL[:\s]*Rp\s*([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
@@ -473,7 +518,6 @@ class OCRSpaceService:
                 r'TOTAL[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'GRAND\s*TOTAL[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
                 r'Total[:\s]+([\d]{1,3}(?:\.\d{3})*(?:,\d{3})?)',
-                r'Total[:\s]+(\d{1,3},\d{3})',  # Special for 3-digit comma
                 r'Total[:\s]+(\d+)',
             ]
         }
@@ -518,9 +562,23 @@ class OCRSpaceService:
                         result[key] = parsed_value
                         break
 
-        # Calculate total if not explicitly found
+        # Calculate tax if not found but percentage is available
+        if result['tax'] == 0 and result['tax_percentage'] > 0 and result['subtotal'] > 0:
+            # Calculate tax based on percentage: Tax = Subtotal × tax_percentage
+            result['tax'] = result['subtotal'] * (result['tax_percentage'] / 100)
+            print(f"[INFO] Calculated tax from percentage: {result['tax_percentage']}% of {result['subtotal']} = {result['tax']}")
+
+        # Calculate total using correct formula: Total = Subtotal + Tax + Service Charge
         if result['total'] == 0:
             result['total'] = result['subtotal'] + result['service_charge'] + result['tax']
+            print(f"[INFO] Calculated total: {result['subtotal']} + {result['service_charge']} + {result['tax']} = {result['total']}")
+        else:
+            # If total is found in OCR, verify it matches our calculation
+            expected_total = result['subtotal'] + result['service_charge'] + result['tax']
+            if abs(result['total'] - expected_total) > 100:  # Allow small difference for rounding
+                print(f"[WARNING] OCR total ({result['total']}) differs from calculated total ({expected_total})")
+                # Use calculated total for consistency
+                result['total'] = expected_total
 
         return result
 

@@ -65,6 +65,12 @@ def process_receipt():
                     'details': ocr_result.get('error', 'Unknown error')
                 }), 500
 
+            # Get raw OCR text for debugging
+            raw_ocr_text = ocr_result.get('raw_text', '')
+
+            # Split raw text into lines for better readability
+            raw_ocr_lines = raw_ocr_text.split('\n') if raw_ocr_text else []
+
             # Prepare response data
             response_data = {
                 'success': True,
